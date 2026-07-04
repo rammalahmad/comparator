@@ -16,6 +16,7 @@ structure Context where
   solutionModule : Lean.Name
   theoremNames : Array Lean.Name
   definitionNames : Array Lean.Name
+  valuePinnedNames : Array Lean.Name
   legalAxioms : Array Lean.Name
   leanPrefix : System.FilePath
   gitLocation : System.FilePath
@@ -40,6 +41,9 @@ def getTheoremNames : M (Array Lean.Name) := do return (← read).theoremNames
 
 @[inline]
 def getDefinitionNames : M (Array Lean.Name) := do return (← read).definitionNames
+
+@[inline]
+def getValuePinnedNames : M (Array Lean.Name) := do return (← read).valuePinnedNames
 
 @[inline]
 def getProjectDir : M System.FilePath := do return (← read).projectDir
@@ -201,6 +205,83 @@ def runKernel (solution : Export.ExportedEnv) : M Unit := do
   discard <| env.replay' constMap
   IO.println "Lean default kernel accepts the solution"
 
+/-- The constants (from both type and value) that a declaration refers to. -/
+private def declUsedConsts (info : Lean.ConstantInfo) : Array Lean.Name :=
+  info.type.getUsedConstants
+    ++ (((info.value? (allowOpaque := true)).map (·.getUsedConstants)).getD #[])
+
+/-- Value-pinning: for each value-pinned definition hole, require the solution's
+value to be *definitionally equal* to the challenge's value.
+
+The kernel's definitional equality builds in proof irrelevance, so this freezes
+the **data** written in the challenge (it must match up to defeq) while leaving
+the inner **proof** obligations free (a `sorryAx` proof-position in the challenge
+is defeq to any real proof of the same proposition in the solution).
+
+This is stronger than a plain definition hole (which pins only the *type*): it
+prevents an agent from swapping the intended object for a degenerate one of the
+same type, while still letting it fill the proof holes.
+
+We use the kernel's own `isDefEq` rather than `MetaM.isDefEq`: the reconstructed
+export environment is a bare *kernel* environment, so the kernel resolves
+built-in constants (`Nat`, kernel-generated constructors/recursors, ...) natively,
+which the elaborator's constant lookup would not find. -/
+def checkValuePinned (challenge solution : Export.ExportedEnv)
+    (names holeNames : Array Lean.Name) : M Unit := do
+  if names.isEmpty then return
+  IO.println "Checking value-pinned definitions (data frozen up to defeq; inner proofs free)."
+  -- SOUNDNESS PREPASS. The defeq check below resolves *both* the challenge and the
+  -- solution value in a single, solution-provided environment. That is only sound
+  -- if every data-carrying constant a pinned value depends on is identical between
+  -- challenge and solution. `compareAt` does NOT guarantee this: it walks only a
+  -- definition hole's *type*, never its value, so a helper referenced solely inside
+  -- a pinned value (`def base := 4` used as `{ n := base, .. }`) is never inspected.
+  -- Without this prepass an agent launders a data change through such a helper
+  -- (`def base := 6`): both values resolve `base` to the solution's copy and the
+  -- defeq trivially holds. So we pin the value's dependency closure: every non-hole
+  -- constant reachable from the challenge value that also exists in the solution
+  -- must match the challenge exactly. Hole constants (theorem/def/value-pinned) are
+  -- intentionally free; challenge-only constants (`sorryAx` at a proof position) are
+  -- proofs, left to proof irrelevance in the defeq check.
+  let holeSet := Std.HashSet.ofArray holeNames
+  for name in names do
+    let some startInfo := challenge.constMap[name]?
+      | throw <| .userError s!"Value-pinned '{name}' is not present in the challenge."
+    let mut stack := declUsedConsts startInfo
+    let mut visited : Std.HashSet Lean.Name := {}
+    while stack.size > 0 do
+      let c := stack.back!
+      stack := stack.pop
+      if !visited.contains c then
+        visited := visited.insert c
+        if !holeSet.contains c then
+          match challenge.constMap[c]?, solution.constMap[c]? with
+          | some cc, some sc =>
+            unless cc == sc do
+              throw <| .userError s!"Value-pinned '{name}' depends on constant '{c}' that the solution redefines; data may not be laundered through a redefined helper."
+            stack := stack ++ declUsedConsts cc
+          | _, _ => pure ()
+  -- Reconstruct an environment: the solution's constants (already verified by
+  -- `compareAt` to match the challenge on every non-hole declaration, and by the
+  -- prepass above to match on every non-hole constant a pinned value depends on),
+  -- plus any challenge-only constants the challenge values refer to (notably
+  -- `sorryAx` at the proof positions).
+  let mut constMap := solution.constMap
+  for (n, c) in challenge.constMap do
+    unless constMap.contains n do
+      constMap := constMap.insert n c
+  constMap := constMap.erase `Quot.mk |>.erase `Quot.lift |>.erase `Quot.ind
+  let env ← (← Lean.mkEmptyEnvironment).replay' constMap
+  for name in names do
+    let some (.defnInfo chal) := challenge.constMap[name]?
+      | throw <| .userError s!"Value-pinned '{name}' is not a definition in the challenge."
+    let some (.defnInfo sol) := solution.constMap[name]?
+      | throw <| .userError s!"Value-pinned '{name}' is not a definition in the solution."
+    unless Lean.Kernel.isDefEqGuarded env {} chal.value sol.value do
+      throw <| .userError
+        s!"Value-pinned definition does not match challenge up to defeq: '{name}'"
+  IO.println "Value-pinned definitions accepted."
+
 def primitiveTargets : M (Array Lean.Name) := do
   -- The challenge needs to have all the built-in constants of the kernel, as the
   -- kernel makes no guarantees when fed other definitions here.
@@ -247,16 +328,21 @@ def verifyMatch (challengeExport : String) (solutionExport : String) :
   let solution ← Export.parseStream (← stringStream solutionExport)
   let theoremNames ← getTheoremNames
   let definitionNames ← getDefinitionNames
+  let valuePinned ← getValuePinnedNames
+  -- Value-pinned holes are graded as definition holes (type pinned, axiom-checked)
+  -- *and* additionally get a defeq value check below.
+  let allDefHoles := definitionNames ++ valuePinned
   let targets := (← getTheoremNames) ++ (← getLegalAxioms)
-  IO.ofExcept <| Comparator.compareAt challenge solution targets definitionNames (← primitiveTargets)
-  IO.ofExcept <| Comparator.checkAxioms solution theoremNames definitionNames (← getLegalAxioms)
+  IO.ofExcept <| Comparator.compareAt challenge solution targets allDefHoles (← primitiveTargets)
+  checkValuePinned challenge solution valuePinned (theoremNames ++ definitionNames ++ valuePinned)
+  IO.ofExcept <| Comparator.checkAxioms solution theoremNames allDefHoles (← getLegalAxioms)
   if ← getNanodaEnabled then
     runNanoda solutionExport
   runKernel solution
 
 def compareIt : M Unit := do
   let exportTargets := (← builtinTargets) ++ (← getTheoremNames) ++ (← getLegalAxioms)
-    ++ (← primitiveTargets) ++ (← getDefinitionNames)
+    ++ (← primitiveTargets) ++ (← getDefinitionNames) ++ (← getValuePinnedNames)
 
   let challengeModule ← getChallengeModule
   safeLakeBuild challengeModule
@@ -275,6 +361,7 @@ structure Config where
   solution_module : String
   theorem_names : Array String
   definition_names : Option (Array String) := none
+  value_pinned_definitions : Option (Array String) := none
   permitted_axioms : Array String
   enable_nanoda : Bool
   deriving Lean.FromJson, Lean.ToJson, Repr
@@ -292,6 +379,7 @@ def M.run (x : M α) (cfg : Config) : IO α := do
     solutionModule := cfg.solution_module.toName,
     theoremNames := cfg.theorem_names.map String.toName,
     definitionNames := cfg.definition_names.getD #[] |>.map String.toName,
+    valuePinnedNames := cfg.value_pinned_definitions.getD #[] |>.map String.toName,
     legalAxioms := cfg.permitted_axioms.map String.toName,
     leanPrefix := leanPrefix,
     gitLocation := gitLocation,
